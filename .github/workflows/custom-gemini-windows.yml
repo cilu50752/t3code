@@ -2,7 +2,7 @@ name: Custom T3 Code 0.1.13 Windows
 on:
   push:
     branches: [custom-0.1.13-gemini]
-    paths: ['.github/workflows/custom-gemini-windows.yml']
+    paths: ['.github/workflows/custom-gemini-windows.yml', 'scripts/custom-backports/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -70,11 +70,75 @@ jobs:
           # #48546/#48745 depend on permission/refresh APIs absent from v0.1.13.
           # Adapt their behavior instead of importing newer translations and drivers.
           python scripts/custom-backports/adapt-48546-48745.py
+          # Manual refresh now waits for the automatic check, then reads again.
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("packages/client-runtime/src/state/usage.test.ts")
+          s = p.read_text(encoding="utf-8")
+          old = '    expect(await manual).toBe("old limits");\n    expect(newCheck).not.toHaveBeenCalled();'
+          new = '    expect(await manual).toBe("new limits");\n    expect(newCheck).toHaveBeenCalledTimes(1);'
+          assert s.count(old) == 1, "Unexpected refresh test baseline"
+          s = s.replace(old, new, 1)
+          s = s.replace("shares an in-flight check and skips duplicate automatic refreshes",
+                        "queues a manual check after an automatic read and skips duplicate automatic refreshes")
+          p.write_text(s, encoding="utf-8", newline="\n")
+          PY
           git add -u
           git commit -m "Backport scoped Antigravity consent and fresh quota refresh (#48546, #48745)"
           sha=a6e1515eac642546686e4a9b5c7034685000f42c
           git fetch --no-tags --no-recurse-submodules --depth=2 upstream "$sha"
-          git cherry-pick -x "$sha" || { git status --short; git diff --name-only --diff-filter=U; git diff --cc; exit 1; }
+          git config merge.conflictStyle merge
+          if ! git cherry-pick -x "$sha"; then
+            # Resolve only these two reviewed conflicts; preserve both test sets.
+            mapfile -t actual < <(git diff --name-only --diff-filter=U | sort)
+            expected=(apps/server/src/provider/antigravityUsageLimits.ts packages/shared/src/usageLimits.test.ts)
+            if [[ "${actual[*]}" != "${expected[*]}" ]]; then
+              git status --short
+              git diff --cc
+              exit 1
+            fi
+            python - <<'PY'
+          import re
+          from pathlib import Path
+          pattern = re.compile(r"^<<<<<<< [^\n]*\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]*\n", re.M | re.S)
+          source = Path("apps/server/src/provider/antigravityUsageLimits.ts")
+          tests = Path("packages/shared/src/usageLimits.test.ts")
+
+          def resolve(path, merge):
+              content = path.read_text(encoding="utf-8")
+              matches = list(pattern.finditer(content))
+              assert len(matches) == 1, f"{path}: expected one reviewed conflict"
+              match = matches[0]
+              fixed = content[:match.start()] + merge(*match.groups()) + content[match.end():]
+              assert not re.search(r"^(<<<<<<< |=======$|>>>>>>> )", fixed, re.M), path
+              return fixed
+
+          def imports(ours, theirs):
+              # v0.1.13 launches the executable directly.
+              assert not ours.strip(), "Unexpected local imports"
+              assert theirs.strip().splitlines() == [
+                  'import { resolveSpawnCommand } from "@t3tools/shared/shell";',
+                  'import { sortUsageWindows } from "@t3tools/shared/usageLimits";',
+              ], "Unexpected incoming imports"
+              return 'import { sortUsageWindows } from "@t3tools/shared/usageLimits";\n'
+
+          def test_cases(ours, theirs):
+              assert 'it("keeps session columns across rows' in ours
+              assert 'it("falls back to weekly resets' in ours
+              assert 'it.each([false, true])("groups Antigravity model families' in theirs
+              # Git factored out the closing }); shared by both tests.
+              assert ours.rstrip().endswith('expect(keys(pool!)).toEqual([["b", "a"]]);')
+              assert theirs.rstrip().endswith("]);")
+              return ours.rstrip() + "\n  });\n\n" + theirs
+
+          changes = [(source, resolve(source, imports)), (tests, resolve(tests, test_cases))]
+          for path, content in changes:
+              path.write_text(content, encoding="utf-8", newline="\n")
+          PY
+            git add -- "${expected[@]}"
+            git diff --cached --check
+            GIT_EDITOR=true git cherry-pick --continue
+          fi
           test -f packages/provider-grok/package.json
           git diff --check "$backport_base" HEAD
           if git diff --name-only "$backport_base" HEAD | grep -i grok; then exit 1; fi
