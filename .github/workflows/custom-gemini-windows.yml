@@ -1,0 +1,72 @@
+name: Custom T3 Code 0.1.13 Windows
+on:
+  push:
+    branches: [custom-0.1.13-gemini]
+    paths: ['.github/workflows/custom-gemini-windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'cilu50752/t3code'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      T3CODE_DESKTOP_SIGNED: 'false'
+      T3CODE_DESKTOP_VERSION: '0.1.13-preview.20261209.1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Backport pinned upstream commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config core.longpaths true
+          git config user.name 'T3 Code custom build'
+          git config user.email 'backport@users.noreply.github.com'
+          git remote add upstream https://github.com/pingdotgg/t3code.git
+          for sha in 2674f6dcaae247f1fc3be39fca85e259c94e72d4 a279138b98a790113b93ed34b22ad9aca090b023 3196692ac3e013700a550c4a2895115859d6ecc3 a6e1515eac642546686e4a9b5c7034685000f42c; do
+            git fetch --no-tags --depth=2 upstream "$sha"
+            git cherry-pick -x "$sha" || { git status --short; git diff --name-only --diff-filter=U; exit 1; }
+          done
+          test -f packages/provider-grok/package.json
+          git diff --check HEAD~4 HEAD
+          if git diff --name-only HEAD~4 HEAD | grep -i grok; then exit 1; fi
+          git format-patch --stdout HEAD~4..HEAD > "$RUNNER_TEMP/backport.patch"
+      - uses: voidzero-dev/setup-vp@v1.22.0
+        with:
+          node-version: '26.13.1'
+          run-install: false
+          cache: false
+      - name: Install dependencies
+        run: vp i --frozen-lockfile
+      - name: Run targeted tests
+        run: >-
+          vp test run
+          apps/server/src/provider/antigravityUsageLimits.test.ts
+          apps/server/src/provider/AntigravityProvider.test.ts
+          apps/server/src/provider/Drivers/AntigravityDriver.test.ts
+          apps/server/src/provider/ProviderRegistry.test.ts
+          apps/server/src/provider/ProviderInstanceRegistry.test.ts
+          packages/shared/src/usageLimits.test.ts
+          packages/client-runtime/src/state/usage.test.ts
+      - name: Build unsigned Windows x64 installer
+        run: vp run dist:desktop:win:x64
+      - name: Collect installer and patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path output -Force | Out-Null
+          $files = @(Get-ChildItem release -File -Filter '*.exe')
+          if ($files.Count -eq 0) { throw 'No installer found in release' }
+          $files | Copy-Item -Destination output
+          Copy-Item "$env:RUNNER_TEMP/backport.patch" output
+          Get-ChildItem output -Filter '*.exe' | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content output/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t3code-custom-win-x64
+          path: output/
+          if-no-files-found: error
