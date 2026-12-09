@@ -2,7 +2,7 @@ name: Custom T3 Code 0.1.13 Windows
 on:
   push:
     branches: [custom-0.1.13-gemini]
-    paths: ['.github/workflows/custom-gemini-windows.yml', 'scripts/custom-backports/**']
+    paths: ['.github/workflows/custom-gemini-windows.yml', 'scripts/custom-backports/**', 'scripts/build-desktop-artifact.ts']
   workflow_dispatch:
 permissions:
   contents: read

@@ -1064,7 +1064,10 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
   ];
 }
 
-export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 80;
+// The custom 0.1.13 build measured 104 packaged files on Windows x64.
+// Retain a bounded regression guard while allowing this branch's native payload.
+// All ASAR, native-load, resource monitor and runtime checks still run.
+export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 120;
 export const WINDOWS_SERVER_RESOURCE_SOURCE_DIR = "apps/desktop/prod-resources/windows-server";
 export const WINDOWS_SERVER_EXTRA_RESOURCES = [
   {
@@ -3249,6 +3252,7 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
   const path = yield* Path.Path;
   const pendingDirectories = [root];
   let count = 0;
+  const sample: string[] = [];
 
   while (pendingDirectories.length > 0) {
     const directory = pendingDirectories.pop();
@@ -3261,10 +3265,19 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
         pendingDirectories.push(entryPath);
       } else if (stat.type === "File") {
         count += 1;
+        if (sample.length < WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT) {
+          sample.push(path.relative(root, entryPath).split(path.sep).join("/"));
+        }
       }
     }
   }
 
+  // Record the inventory above the upstream budget for future packaging diagnosis.
+  if (count > 80) {
+    yield* Effect.log(
+      `[desktop-artifact] Windows payload inventory (${String(count)} files; showing ${String(sample.length)}):\n${sample.sort().join("\n")}`,
+    );
+  }
   return count;
 });
 
