@@ -1,0 +1,382 @@
+diff --git a/apps/server/src/provider/AntigravityProvider.ts b/apps/server/src/provider/AntigravityProvider.ts
+--- a/apps/server/src/provider/AntigravityProvider.ts
++++ b/apps/server/src/provider/AntigravityProvider.ts
+@@ -8,11 +8,16 @@
+   type ServerProvider,
+   type ServerProviderModel,
+   type ServerProviderSlashCommand,
++  type ServerProviderUsageLimits,
+ } from "@t3tools/contracts";
+ import { createModelCapabilities } from "@t3tools/shared/model";
++import * as Clock from "effect/Clock";
++import * as Context from "effect/Context";
+ import * as DateTime from "effect/DateTime";
++import * as Deferred from "effect/Deferred";
+ import * as Effect from "effect/Effect";
+ import * as Equal from "effect/Equal";
++import * as FiberHandle from "effect/FiberHandle";
+ import * as Option from "effect/Option";
+ import * as Predicate from "effect/Predicate";
+ import * as Result from "effect/Result";
+@@ -37,6 +42,7 @@
+   isCommandMissingCause,
+   type ServerProviderDraft,
+ } from "@t3tools/provider-core/server/snapshotProbe";
++import { resolveUsageLimitsAfterProbe } from "@t3tools/provider-core/server/usageLimits";
+ 
+ import { antigravityThinkingConfig } from "./acp/AntigravityAcpSupport.ts";
+ 
+@@ -46,6 +52,12 @@
+ const SIGN_IN_MESSAGE = "Sign in with Google to use Antigravity.";
+ const AUTH_UNCHECKED_MESSAGE =
+   "Antigravity is installed. Google account access is not checked yet.";
++// Set while a finished quota read republishes, so that health check does not read again.
++// Each read launches agy, which unpacks about 1 GB, so minute-long health checks read less often.
++const USAGE_REFRESH_INTERVAL_MS = 5 * 60_000;
++const PublishingUsage = Context.Reference<boolean>("t3/provider/AntigravityPublishingUsage", {
++  defaultValue: () => false,
++});
+ 
+ type SessionSetupResult = Pick<
+   AcpSessionRuntime.AcpSessionRuntimeStartResult["sessionSetupResult"],
+@@ -196,6 +208,8 @@
+     EffectAcpErrors.AcpError | ProviderSetupError
+   >;
+   readonly supportsTextGeneration: Effect.Effect<boolean>;
++  readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
++  readonly clearUsage?: Effect.Effect<void>;
+   readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
+   readonly auth?: { readonly type: string; readonly label: string };
+   /** Modes the last session advertised, saved because initialize alone does not report them. */
+@@ -298,6 +312,58 @@
+     Effect.flatMap((state) => options.stampIdentity(state.draft)),
+   );
+ 
++  // The quota read can take 30 seconds, so it never blocks readiness or a session start.
++  // One read runs at a time; sign-in and sign-out interrupt it so a stale account never lands.
++  const usageRead = yield* FiberHandle.make();
++  const republish = yield* Deferred.make<Effect.Effect<ServerProvider>>();
++  const scope = yield* Effect.scope;
++  let lastUsageReadAt: number | undefined;
++  const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (throttled = false) {
++    if (!options.probeUsage || (yield* PublishingUsage)) return;
++    const now = yield* Clock.currentTimeMillis;
++    if (
++      throttled &&
++      lastUsageReadAt !== undefined &&
++      now - lastUsageReadAt < USAGE_REFRESH_INTERVAL_MS
++    ) {
++      return;
++    }
++    lastUsageReadAt = now;
++    yield* FiberHandle.run(
++      usageRead,
++      options.probeUsage.pipe(
++        Effect.flatMap((probed) =>
++          SubscriptionRef.update(metadata, (state) => ({
++            ...state,
++            draft: {
++              ...state.draft,
++              usageLimits: resolveUsageLimitsAfterProbe({
++                published: state.draft.usageLimits,
++                probed,
++              }),
++            },
++          })),
++        ),
++        // Enrichment cannot change published limits; a health check publishes them.
++        Effect.andThen(
++          Deferred.await(republish).pipe(
++            Effect.flatten,
++            Effect.provideService(PublishingUsage, true),
++            Effect.ignoreCause({ log: true }),
++            Effect.forkIn(scope),
++          ),
++        ),
++      ),
++      // Store the fiber before it runs, so a sign-out during the read can interrupt it.
++      { onlyIfMissing: true, startImmediately: false },
++    );
++  });
++  const resetUsage = Effect.gen(function* () {
++    lastUsageReadAt = undefined;
++    yield* FiberHandle.clear(usageRead);
++    if (options.clearUsage) yield* options.clearUsage;
++  });
++
+   const checkProvider = Effect.fn("checkAntigravityProvider")(function* () {
+     if (!settings.enabled) return yield* getSnapshot;
+     const before = yield* SubscriptionRef.get(metadata);
+@@ -345,6 +411,7 @@
+           version: version === "unknown" ? draft.version : version || draft.version,
+           status: errorMessage ? "error" : authenticated ? "ready" : "warning",
+           checkedAt: updatedAt,
++          usageLimits: missingInstallation ? undefined : draft.usageLimits,
+           ...(missingInstallation
+             ? {
+                 models: [],
+@@ -371,6 +438,7 @@
+       const stored = deferFailure && state.draft.status === "ready" ? state : checked;
+       return [checked, stored === state ? Option.none() : Option.some(stored)];
+     });
++    if (initialized !== undefined) yield* refreshUsage(true);
+     return yield* options.stampIdentity(next.draft);
+   });
+ 
+@@ -394,6 +462,7 @@
+         ),
+       ),
+   });
++  yield* Deferred.succeed(republish, managed.refresh);
+ 
+   const onSessionStarted = Effect.fn("AntigravityProvider.onSessionStarted")(function* (
+     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
+@@ -461,6 +530,7 @@
+       return [draft.supportedRuntimeModes, next] as const;
+     });
+     yield* rememberRuntimeModes(previousModes, supportedRuntimeModes);
++    if (!before.draft.usageLimits || before.draft.usageLimits.unavailable) yield* refreshUsage();
+   });
+ 
+   const onConfigOptionsUpdated = Effect.fn("AntigravityProvider.onConfigOptionsUpdated")(function* (
+@@ -520,6 +590,7 @@
+   });
+ 
+   const clearAccountMetadata = Effect.fn("AntigravityProvider.clearAccountMetadata")(function* () {
++    yield* resetUsage;
+     if (!settings.enabled) return;
+     const updatedAt = DateTime.formatIso(yield* DateTime.now);
+     const previousModes = yield* SubscriptionRef.modify(metadata, (state) => [
+@@ -541,10 +612,18 @@
+           workspaceSnapshots: [],
+           supportedRuntimeModes: RUNTIME_MODES_WITHOUT_AUTO,
+           supportsTextGeneration: false,
++          usageLimits: undefined,
+         },
+       } satisfies AntigravityProviderState,
+     ]);
+     yield* rememberRuntimeModes(previousModes, RUNTIME_MODES_WITHOUT_AUTO);
++    // Enrichment keeps published limits, so only a health check removes the old account's.
++    yield* Deferred.await(republish).pipe(
++      Effect.flatten,
++      Effect.provideService(PublishingUsage, true),
++      Effect.ignoreCause({ log: true }),
++      Effect.forkIn(scope),
++    );
+     discoveredSkills.clear();
+     workspaceCommands.clear();
+     thinkingLevels.clear();
+@@ -587,6 +666,23 @@
+     onSessionStarted,
+     onConfigOptionsUpdated,
+     onAvailableCommands,
++    // The new sign-in may be another account. Clear and republish its limits so a failed read
++    // cannot fall back to them; the session start then reads the new account's limits.
++    onSignedIn: resetUsage.pipe(
++      Effect.andThen(
++        SubscriptionRef.update(metadata, (state) => {
++          const { usageLimits: _previousAccount, ...draft } = state.draft;
++          return { ...state, draft };
++        }),
++      ),
++      Effect.andThen(
++        Deferred.await(republish).pipe(
++          Effect.flatten,
++          Effect.provideService(PublishingUsage, true),
++        ),
++      ),
++      Effect.asVoid,
++    ),
+     onSignedOut: clearAccountMetadata(),
+     onAuthRequired: clearAccountMetadata(),
+     snapshotForCwd,
+diff --git a/apps/server/src/provider/Drivers/AntigravityDriver.ts b/apps/server/src/provider/Drivers/AntigravityDriver.ts
+--- a/apps/server/src/provider/Drivers/AntigravityDriver.ts
++++ b/apps/server/src/provider/Drivers/AntigravityDriver.ts
+@@ -72,6 +72,7 @@
+ import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
+ import { ProviderDriverError } from "../Errors.ts";
+ import { makeAntigravityProvider } from "../AntigravityProvider.ts";
++import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
+ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+ import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
+ import {
+@@ -526,7 +527,11 @@
+     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
+       instanceId,
+       makeRuntime: makeDisposableRuntime,
+-      onAuthenticated: publishCatalog,
++      // A new sign-in may be another account; drop any in-flight quota read first.
++      onAuthenticated: (started, runtime) =>
++        Effect.suspend(() => provider.onSignedIn).pipe(
++          Effect.andThen(publishCatalog(started, runtime)),
++        ),
+       onSignedOut: Effect.suspend(() => provider.onSignedOut),
+       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
+       codeLogin,
+@@ -571,10 +576,22 @@
+       };
+     });
+ 
++    const usage = yield* makeAntigravityUsageProbe({
++      profileDirectory,
++      authMethod: auth.authMethod,
++      environment: processEnvironment,
++      executable: installation.acquire(settings.binaryPath, processEnvironment),
++    }).pipe(
++      Effect.provideService(FileSystem.FileSystem, fileSystem),
++      Effect.provideService(Path.Path, path),
++      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
++    );
+     const provider = yield* makeAntigravityProvider(settings, {
+       environment: processEnvironment,
+       stampIdentity: classifyModels,
+       probe,
++      probeUsage: usage.probe,
++      clearUsage: usage.clear,
+       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
+       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
+       rememberRuntimeModes: (modes) =>
+diff --git a/apps/server/src/provider/antigravityAuthSupport.ts b/apps/server/src/provider/antigravityAuthSupport.ts
+--- a/apps/server/src/provider/antigravityAuthSupport.ts
++++ b/apps/server/src/provider/antigravityAuthSupport.ts
+@@ -245,6 +245,59 @@
+   };
+ }
+ 
++/** Bundled Python may look for certificates at paths absent on this Linux distribution. */
++export const resolveAntigravityCaBundle = Effect.fn("resolveAntigravityCaBundle")(function* (
++  platform: NodeJS.Platform,
++  baseEnv: NodeJS.ProcessEnv,
++) {
++  if (platform !== "linux") return undefined;
++  const fs = yield* FileSystem.FileSystem;
++  const path = yield* Path.Path;
++  // Relative paths would resolve differently when the agent runs in the project directory.
++  for (const candidate of [
++    baseEnv.NIX_SSL_CERT_FILE,
++    "/etc/ssl/certs/ca-bundle.crt",
++    "/etc/ssl/certs/ca-certificates.crt",
++    "/etc/pki/tls/certs/ca-bundle.crt",
++    "/etc/ssl/cert.pem",
++  ]) {
++    if (
++      candidate &&
++      path.isAbsolute(candidate) &&
++      (yield* fs.exists(candidate).pipe(Effect.orElseSucceed(() => false)))
++    ) {
++      return candidate;
++    }
++  }
++  return undefined;
++});
++
++/** `agy usage` ignores GEMINI_HOME and reads its sign-in under `$HOME/.gemini`, so it runs with a private home. */
++export function antigravityUsageEnvironment(
++  baseEnv: NodeJS.ProcessEnv,
++  home: string,
++  caBundlePath: string | undefined,
++) {
++  const environment: NodeJS.ProcessEnv = {};
++  for (const [key, value] of Object.entries(baseEnv)) {
++    if (!removedEnvironmentKeys.has(key.toUpperCase())) environment[key] = value;
++  }
++  return {
++    ...environment,
++    ...(caBundlePath !== undefined &&
++    baseEnv.SSL_CERT_FILE === undefined &&
++    baseEnv.SSL_CERT_DIR === undefined
++      ? { SSL_CERT_FILE: caBundlePath }
++      : {}),
++    HOME: home,
++    USERPROFILE: home,
++    // Keeps the CLI on the copied token file instead of the keyring entry every profile shares.
++    SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
++    AGY_ACP_FORCE_FILE_STORAGE: "1",
++    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
++  };
++}
++
+ class AntigravitySkillLinkError extends Schema.TaggedError<AntigravitySkillLinkError>()(
+   "AntigravitySkillLinkError",
+   { link: Schema.String, cause: Schema.Defect() },
+@@ -442,27 +495,7 @@
+   const geminiHome = path.resolve(input.profileDirectory);
+   const acpDirectory = path.join(geminiHome, "antigravity-acp");
+   const tempDirectory = input.tempDirectory ?? path.join(acpDirectory, "tmp");
+-  let caBundlePath: string | undefined;
+-  if (platform === "linux") {
+-    // Bundled Python may look for certificates at paths absent on this distribution.
+-    // Relative paths would resolve differently when the agent runs in the project directory.
+-    for (const candidate of [
+-      (input.baseEnv ?? process.env).NIX_SSL_CERT_FILE,
+-      "/etc/ssl/certs/ca-bundle.crt",
+-      "/etc/ssl/certs/ca-certificates.crt",
+-      "/etc/pki/tls/certs/ca-bundle.crt",
+-      "/etc/ssl/cert.pem",
+-    ]) {
+-      if (
+-        candidate &&
+-        path.isAbsolute(candidate) &&
+-        (yield* fs.exists(candidate).pipe(Effect.orElseSucceed(() => false)))
+-      ) {
+-        caBundlePath = candidate;
+-        break;
+-      }
+-    }
+-  }
++  const caBundlePath = yield* resolveAntigravityCaBundle(platform, input.baseEnv ?? process.env);
+   const profile: AntigravityProfile = {
+     platform,
+     geminiHome,
+diff --git a/apps/server/src/provider/model-manifest.json b/apps/server/src/provider/model-manifest.json
+--- a/apps/server/src/provider/model-manifest.json
++++ b/apps/server/src/provider/model-manifest.json
+@@ -1,6 +1,6 @@
+ {
+   "version": 1,
+-  "updatedAt": "2026-11-20T23:50:00Z",
++  "updatedAt": "2026-12-02T21:00:00Z",
+   "compatibility": [
+     {
+       "driver": "codex",
+@@ -90,7 +90,7 @@
+       "driver": "antigravity",
+       "t3CodeRange": ">=0.1.10",
+       "versionPattern": "^(?:agy_acp_server_)?(\\d+\\.\\d+\\.\\d+)(?:-[0-9A-Za-z.-]+)?$",
+-      "recommendedRange": ">=1.5.12 <2",
++      "recommendedRange": ">=1.5.22 <2",
+       "ranges": [
+         { "range": ">=1.5.0 <2", "status": "supported" },
+         { "range": "<1.5.0", "status": "broken" }
+diff --git a/docs/user/providers-antigravity.md b/docs/user/providers-antigravity.md
+--- a/docs/user/providers-antigravity.md
++++ b/docs/user/providers-antigravity.md
+@@ -10,7 +10,7 @@
+ 
+ - **Remote sign-in**: Paste the temporary code (or full URL) from Google's completion page into T3 Code's code field.
+ - **Manual binary**: Install [Antigravity CLI](https://antigravity.google/docs/getting-started) and set **Binary path** to `agy`. Leave blank to use the managed runtime (or `PATH`).
+-- **Updates**: Click **Update Antigravity** in provider settings. T3 Code requires Antigravity **1.5.1+** (1.5.12+ recommended); running threads finish on their original runtime.
++- **Updates**: Click **Update Antigravity** in provider settings. T3 Code requires Antigravity **1.5.1+** (1.5.22+ recommended); running threads finish on their original runtime.
+ 
+ ### Sign-in methods
+ 
+@@ -52,6 +52,6 @@
+ 
+ ## Usage and troubleshooting
+ 
+-- T3 Code does not read your Google account's Antigravity allowances; **Usage** shows tokens and cost from Antigravity's local history.
++- With a Google sign-in and Antigravity 1.5.22+, **Usage → Limits** shows your Gemini and Claude/GPT allowances, read with `agy usage`. **Usage** shows tokens and cost from Antigravity's local history.
+ - Use **Refresh provider status** (web/desktop) or **Refresh models** (mobile) to reload models and access.
+ - For `SUBSCRIPTION_REQUIRED` or account restriction errors, see [Google's account plans](https://antigravity.google/docs/plans).
+diff --git a/docs/user/usage.md b/docs/user/usage.md
+--- a/docs/user/usage.md
++++ b/docs/user/usage.md
+@@ -37,6 +37,7 @@
+   - **OpenCode**: OpenCode 2 servers with usage reporting show Go allowances and Console budgets for the connected workspace. Local servers can also report Go usage from a Go API key (`OPENCODE_API_KEY`).
+   - **Cursor**: Reports monthly Auto + API quotas via `CURSOR_AUTH_TOKEN` or default-endpoint sign-in/`CURSOR_API_KEY`.
+   - **Grok**: Reports billing-period quotas for `grok login` (not `XAI_API_KEY`).
++  - **Antigravity**: Google sign-ins report the Gemini and Claude/GPT 5-hour and weekly limits through `agy usage`, which needs Antigravity 1.5.22 or newer. The same Google account is not matched across environments, so it can appear once per environment.
+   - **Muse Code**: Reports session/weekly limits after running in a thread (not persisted across restarts).
+   - Pure API-key accounts generally do not report subscription limits.
+ - **Mobile widget**: Add the **Subscription usage** widget on iOS or Android to monitor Codex and Claude quotas from your home screen.
