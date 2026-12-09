@@ -42,7 +42,29 @@ jobs:
           git remote add upstream https://github.com/pingdotgg/t3code.git
           for sha in 2674f6dcaae247f1fc3be39fca85e259c94e72d4 a279138b98a790113b93ed34b22ad9aca090b023 3196692ac3e013700a550c4a2895115859d6ecc3 a6e1515eac642546686e4a9b5c7034685000f42c; do
             git fetch --no-tags --no-recurse-submodules --depth=2 upstream "$sha"
-            git cherry-pick -x "$sha" || { git status --short; git diff --name-only --diff-filter=U; exit 1; }
+            if ! git cherry-pick -x "$sha"; then
+              if [[ "$sha" == 2674f6dcaae247f1fc3be39fca85e259c94e72d4 ]]; then
+                # Resolve only the six reviewed v0.1.13 conflicts using our
+                # context-checked patch. Preserve all other upstream changes.
+                patch=scripts/custom-backports/47750-v0.1.13.patch
+                mapfile -t expected < <(sed -n 's|^+++ b/||p' "$patch" | sort)
+                mapfile -t actual < <(git diff --name-only --diff-filter=U | sort)
+                if [[ "${expected[*]}" != "${actual[*]}" ]]; then
+                  printf 'Unexpected conflict paths: %s\n' "${actual[@]}"
+                  exit 1
+                fi
+                git checkout --ours -- "${expected[@]}"
+                git add -- "${expected[@]}"
+                git apply --check --index "$patch"
+                git apply --index "$patch"
+                GIT_EDITOR=true git cherry-pick --continue
+              else
+                git status --short
+                git diff --name-only --diff-filter=U
+                git diff --cc
+                exit 1
+              fi
+            fi
           done
           test -f packages/provider-grok/package.json
           git diff --check HEAD~4 HEAD
