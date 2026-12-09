@@ -9,7 +9,11 @@ permissions:
 jobs:
   build:
     if: github.repository == 'cilu50752/t3code'
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -81,6 +85,30 @@ jobs:
           s = s.replace(old, new, 1)
           s = s.replace("shares an in-flight check and skips duplicate automatic refreshes",
                         "queues a manual check after an automatic read and skips duplicate automatic refreshes")
+          p.write_text(s, encoding="utf-8", newline="\n")
+          PY
+          # Make the Pi cache test independent of the real runner's PATH.
+          # Run the real POSIX login-shell integration only on POSIX runners.
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("apps/server/src/provider/ProviderRegistry.test.ts")
+          s = p.read_text(encoding="utf-8")
+          def replace_once(old, new):
+              global s
+              assert s.count(old) == 1, f"Unexpected test baseline: {old[:100]}"
+              s = s.replace(old, new, 1)
+          replace_once(
+              'yield* registry.refreshInstance(instance.instanceId);\n                assert.deepStrictEqual(\n                  (yield* readProviderStatusCache(filePath))?.models,\n                  restarted ? retainedModels : refreshedProvider.models,',
+              'const refreshed = yield* registry.refreshInstance(instance.instanceId);\n                assert.deepStrictEqual(refreshed[0]?.models, restarted ? retainedModels : refreshedProvider.models);\n                assert.deepStrictEqual(\n                  (yield* readProviderStatusCache(filePath))?.models,\n                  restarted ? retainedModels : refreshedProvider.models,',
+          )
+          replace_once(
+              'prefix: "t3-pi-model-cache-",\n              }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),\n            ),',
+              'prefix: "t3-pi-model-cache-",\n              }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),\n            ),\n            Effect.provideService(HostProcess.Platform, "win32"),\n            Effect.provideService(HostProcess.Environment, { PATH: "C:\\\\Windows" }),\n            Effect.provideService(WindowsShellEnvironment, () => Effect.succeed({ PATH: "C:\\\\Windows" })),',
+          )
+          replace_once(
+              '])("rebuilds only instances missing their CLI when a refresh finds a new $name", (host) =>',
+              '].filter((host) => host.platform !== "linux" || process.platform !== "win32"))("rebuilds only instances missing their CLI when a refresh finds a new $name", (host) =>',
+          )
           p.write_text(s, encoding="utf-8", newline="\n")
           PY
           git add -u
@@ -161,8 +189,10 @@ jobs:
           packages/shared/src/usageLimits.test.ts
           packages/client-runtime/src/state/usage.test.ts
       - name: Build unsigned Windows x64 installer
+        if: runner.os == 'Windows'
         run: vp run dist:desktop:win:x64
       - name: Collect installer and patch
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -173,6 +203,7 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP/backport.patch" output
           Get-ChildItem output -Filter '*.exe' | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content output/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
         with:
           name: t3code-custom-win-x64
           path: output/
