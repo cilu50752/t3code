@@ -40,7 +40,8 @@ jobs:
           git config user.name 'T3 Code custom build'
           git config user.email 'backport@users.noreply.github.com'
           git remote add upstream https://github.com/pingdotgg/t3code.git
-          for sha in 2674f6dcaae247f1fc3be39fca85e259c94e72d4 a279138b98a790113b93ed34b22ad9aca090b023 3196692ac3e013700a550c4a2895115859d6ecc3 a6e1515eac642546686e4a9b5c7034685000f42c; do
+          backport_base=$(git rev-parse HEAD)
+          for sha in 2674f6dcaae247f1fc3be39fca85e259c94e72d4; do
             git fetch --no-tags --no-recurse-submodules --depth=2 upstream "$sha"
             if ! git cherry-pick -x "$sha"; then
               if [[ "$sha" == 2674f6dcaae247f1fc3be39fca85e259c94e72d4 ]]; then
@@ -66,10 +67,18 @@ jobs:
               fi
             fi
           done
+          # #48546/#48745 depend on permission/refresh APIs absent from v0.1.13.
+          # Adapt their behavior instead of importing newer translations and drivers.
+          python scripts/custom-backports/adapt-48546-48745.py
+          git add -u
+          git commit -m "Backport scoped Antigravity consent and fresh quota refresh (#48546, #48745)"
+          sha=a6e1515eac642546686e4a9b5c7034685000f42c
+          git fetch --no-tags --no-recurse-submodules --depth=2 upstream "$sha"
+          git cherry-pick -x "$sha" || { git status --short; git diff --name-only --diff-filter=U; git diff --cc; exit 1; }
           test -f packages/provider-grok/package.json
-          git diff --check HEAD~4 HEAD
-          if git diff --name-only HEAD~4 HEAD | grep -i grok; then exit 1; fi
-          git format-patch --stdout HEAD~4..HEAD > "$RUNNER_TEMP/backport.patch"
+          git diff --check "$backport_base" HEAD
+          if git diff --name-only "$backport_base" HEAD | grep -i grok; then exit 1; fi
+          git format-patch --stdout "$backport_base"..HEAD > "$RUNNER_TEMP/backport.patch"
       - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # upstream v1.15.0
         with:
           node-version-file: package.json
