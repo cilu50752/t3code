@@ -1,4 +1,5 @@
-import type * as EffectAcpSchema from "effect-acp/compat";
+import * as EffectAcpSchema from "effect-acp/compat";
+import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type ProviderApprovalOption,
@@ -151,6 +152,16 @@ export const makeGrokAcpRuntime = Effect.fn("GrokAcpSupport.makeGrokAcpRuntime")
   );
   return yield* makeXAiPromptCompletionRuntime(runtime);
 });
+
+// Grok advertises its legacy model catalog in initialize metadata.
+const isSessionModelState = Schema.is(EffectAcpSchema.SessionModelState);
+export function sessionModelStateFromInitialize(
+  initializeResult: EffectAcpSchema.InitializeResponse,
+): EffectAcpSchema.SessionModelState | undefined {
+  const meta = initializeResult._meta;
+  const modelState = meta !== null && typeof meta === "object" ? meta.modelState : undefined;
+  return isSessionModelState(modelState) ? modelState : undefined;
+}
 
 // This product name is not an ACP model ID; it selects the current session model.
 export const GROK_DEFAULT_MODEL_SLUG = "grok-build";

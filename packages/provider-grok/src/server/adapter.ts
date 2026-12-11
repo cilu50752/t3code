@@ -38,6 +38,7 @@ import {
   grokApprovalOptions,
   makeGrokAcpRuntime,
   resolveGrokAcpBaseModelId,
+  sessionModelStateFromInitialize,
 } from "./acpSupport.ts";
 import { grokReasoningOptionsFromModel } from "./status.ts";
 import {
@@ -64,10 +65,7 @@ import {
 } from "./xaiAcpExtension.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { acpPermissionDisposition } from "@t3tools/provider-acp/server/clientPolicy";
-import {
-  findModelConfigOption,
-  sessionModelStateFromInitialize,
-} from "@t3tools/provider-acp/server/runtimeModel";
+import { findModelConfigOption } from "@t3tools/provider-acp/server/runtimeModel";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
