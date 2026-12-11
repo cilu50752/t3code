@@ -48,8 +48,14 @@ jobs:
           set -euo pipefail
           vp test run packages/provider-grok/src/server
           vp test run packages/provider-acp/src/server/adapter.test.ts apps/server/src/mcp/McpGateway.test.ts packages/contracts/src/settings.test.ts
+      # The upstream Vite+ cache setup publishes a Git Bash path. Use the
+      # same shell as the successful typecheck/tests and upstream release job.
       - name: Build unsigned Windows x64 installer
-        run: vp run dist:desktop:win:x64
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v vp
+          vp run dist:desktop:win:x64
       - name: Collect installer and checksums
         shell: pwsh
         run: |
