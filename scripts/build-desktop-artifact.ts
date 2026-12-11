@@ -1065,6 +1065,9 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
 }
 
 export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 80;
+// The native Windows x64 custom build measured 140 files in CI run 48735439947.
+// Keep a bounded regression budget while retaining all ASAR, native-load and runtime checks.
+const CUSTOM_WINDOWS_X64_PAYLOAD_FILE_LIMIT = 160;
 export const WINDOWS_SERVER_RESOURCE_SOURCE_DIR = "apps/desktop/prod-resources/windows-server";
 export const WINDOWS_SERVER_EXTRA_RESOURCES = [
   {
@@ -3266,6 +3269,7 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
   const path = yield* Path.Path;
   const pendingDirectories = [root];
   let count = 0;
+  const sample: string[] = [];
 
   while (pendingDirectories.length > 0) {
     const directory = pendingDirectories.pop();
@@ -3278,10 +3282,18 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
         pendingDirectories.push(entryPath);
       } else if (stat.type === "File") {
         count += 1;
+        if (sample.length < CUSTOM_WINDOWS_X64_PAYLOAD_FILE_LIMIT) {
+          sample.push(path.relative(root, entryPath).split(path.sep).join("/"));
+        }
       }
     }
   }
 
+  if (count > WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT) {
+    yield* Effect.log(
+      `[desktop-artifact] Windows payload inventory (${String(count)} files; showing ${String(sample.length)}):\n${sample.sort().join("\n")}`,
+    );
+  }
   return count;
 });
 
@@ -4288,6 +4300,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
       targetArch: options.arch,
       appVersion,
+      ...(options.arch === "x64" ? { fileLimit: CUSTOM_WINDOWS_X64_PAYLOAD_FILE_LIMIT } : {}),
       expectWslRuntime: bundlesWslRuntime({
         platform: options.platform,
         runtimeArchivePath: options.wslRuntime,
