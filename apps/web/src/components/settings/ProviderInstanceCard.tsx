@@ -1301,7 +1301,6 @@ export function ProviderInstanceCard({
             <Switch
               checked={enabled}
               disabled={
-                instance.driver === "grok" ||
                 readOnly ||
                 (projectOverride !== undefined && !canWriteSettings)
               }

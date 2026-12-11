@@ -3,6 +3,15 @@
   "updatedAt": "2026-12-06T09:00:00Z",
   "compatibility": [
     {
+      "driver": "grok",
+      "t3CodeRange": ">=0.0.42",
+      "recommendedRange": ">=1.0.13",
+      "ranges": [
+        { "range": ">=1.0.13", "status": "supported" },
+        { "range": "<1.0.13", "status": "broken" }
+      ]
+    },
+    {
       "driver": "codex",
       "t3CodeRange": ">=0.0.44",
       "recommendedRange": ">=0.159.0",

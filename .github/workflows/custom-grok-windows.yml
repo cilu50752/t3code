@@ -1,0 +1,67 @@
+name: Custom T3 Code 0.1.16 Grok Windows
+on:
+  push:
+    branches: [custom-0.1.16-grok]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: custom-grok-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    if: github.repository == 'cilu50752/t3code'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      T3CODE_DESKTOP_SIGNED: 'false'
+      T3CODE_DESKTOP_VERSION: '0.1.16-preview.20261211.1'
+    steps:
+      - name: Checkout pinned custom branch without orphan submodules
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init .
+          git config core.longpaths true
+          git config submodule.recurse false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$GITHUB_SHA"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+          git log -1 --format=%H
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --frozen-lockfile
+      - name: Typecheck restored provider and integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          vp run --filter @t3tools/provider-grok typecheck
+          vp run --filter @t3tools/client-runtime typecheck
+          vp run --filter t3 typecheck
+      - name: Test Grok driver and shared MCP
+        shell: bash
+        run: |
+          set -euo pipefail
+          vp test run packages/provider-grok/src/server
+          vp test run packages/provider-acp/src/server/adapter.test.ts apps/server/src/mcp/McpGateway.test.ts packages/contracts/src/settings.test.ts
+      - name: Build unsigned Windows x64 installer
+        run: vp run dist:desktop:win:x64
+      - name: Collect installer and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path output -Force | Out-Null
+          $files = @(Get-ChildItem release -File -Filter '*.exe')
+          if ($files.Count -eq 0) { throw 'No installer found in release' }
+          $files | Copy-Item -Destination output
+          Get-ChildItem output -Filter '*.exe' | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content output/SHA256SUMS.txt
+          git rev-parse HEAD | Set-Content output/SOURCE_COMMIT.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: t3code-custom-0.1.16-grok-win-x64
+          path: output/
+          if-no-files-found: error
