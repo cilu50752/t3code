@@ -13,7 +13,8 @@ import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { grokProbeEnvironment } from "./probeEnvironment.ts";
 
 const GROK_SKILLS_PROBE_TIMEOUT_MS = 4_000;
-// The composer's chip rule, anchored to the message start, so `$25` never names a skill.
+// Grok expands a bare leading slash command, not a chip wrapped in punctuation or Markdown.
+// Keep the shared skill name grammar but require a literal leading mention and whitespace/end.
 const LEADING_SKILL_MENTION = new RegExp(`^\\s*${SKILL_MENTION_PATTERN.source}`, "u");
 
 /** A message opening with a mention, such as `deploy` and ` ship it` for `$deploy ship it`. */
@@ -21,8 +22,10 @@ export function leadingGrokSkillMention(
   text: string,
 ): { readonly name: string; readonly rest: string } | undefined {
   const match = LEADING_SKILL_MENTION.exec(text);
-  if (match?.[2] === undefined) return undefined;
-  return { name: match[2], rest: text.slice(match[0].length) };
+  if (match?.[2] === undefined || match[1]?.trim() !== "") return undefined;
+  const rest = text.slice(match[0].length);
+  if (rest.length > 0 && !/^\s/u.test(rest)) return undefined;
+  return { name: match[2], rest };
 }
 
 class GrokSkillsProbeError extends Schema.TaggedError<GrokSkillsProbeError>()(
